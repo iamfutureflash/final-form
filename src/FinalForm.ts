@@ -471,6 +471,11 @@ function createForm<
 
     const hasAsyncValidations = promises.length > 0;
     const asyncValidationPromiseKey = ++nextAsyncValidationKey;
+    fieldKeys.forEach((name) => {
+      if (state.fields[name]) {
+        state.fields[name].validationRunKey = asyncValidationPromiseKey;
+      }
+    });
     const promise = Promise.all(promises)
       .then(clearAsyncValidationPromise(asyncValidationPromiseKey))
       .catch((error) => {
@@ -483,6 +488,25 @@ function createForm<
     if (hasAsyncValidations) {
       asyncValidationPromises[asyncValidationPromiseKey] = promise;
     }
+
+    const mergeFieldErrors = (
+      errors: AnyObject,
+      forEachError: (fn: (name: string, error: any) => void) => void,
+    ): AnyObject => {
+      let merged = errors;
+      forEachError((name, error) => {
+        merged = setIn(merged, name, error) || {};
+      });
+      forEachError((name, error) => {
+        if (error && error[ARRAY_ERROR]) {
+          const existing = getIn(merged, name);
+          const copy: any = [...existing];
+          copy[ARRAY_ERROR] = error[ARRAY_ERROR];
+          merged = setIn(merged, name, copy);
+        }
+      });
+      return merged;
+    };
 
     const processErrors = (afterAsync: boolean) => {
       let merged = {
@@ -514,17 +538,7 @@ function createForm<
           }
         });
       };
-      forEachError((name, error) => {
-        merged = setIn(merged, name, error) || {};
-      });
-      forEachError((name, error) => {
-        if (error && error[ARRAY_ERROR]) {
-          const existing = getIn(merged, name);
-          const copy: any = [...existing];
-          copy[ARRAY_ERROR] = error[ARRAY_ERROR];
-          merged = setIn(merged, name, copy);
-        }
-      });
+      merged = mergeFieldErrors(merged, forEachError);
       if (!shallowEqual(formState.errors, merged)) {
         formState.errors = merged;
       }
@@ -532,6 +546,22 @@ function createForm<
         formState.asyncErrors = asyncRecordLevelErrors;
       }
       formState.error = recordLevelErrors[FORM_ERROR];
+    };
+
+    // A newer run has replaced the record-level results, but it may have been
+    // limited to other fields. Keep the errors of fields it did not validate.
+    const processSupersededErrors = () => {
+      const names = fieldKeys.filter(
+        (name) =>
+          fieldLevelErrors[name] &&
+          state.fields[name] &&
+          state.fields[name].validationRunKey === asyncValidationPromiseKey,
+      );
+      if (names.length) {
+        state.formState.errors = mergeFieldErrors(state.formState.errors, (fn) =>
+          names.forEach((name) => fn(name, fieldLevelErrors[name])),
+        );
+      }
     };
 
     if (hasAsyncValidations) {
@@ -563,7 +593,7 @@ function createForm<
       promise
         .then(() => {
           if (nextAsyncValidationKey > asyncValidationPromiseKey) {
-            // if this async validator has been superseded by another, ignore its results
+            processSupersededErrors();
             return;
           }
 

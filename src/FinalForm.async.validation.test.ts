@@ -202,19 +202,76 @@ describe("FinalForm.async.validation", () => {
     form.change("b", "1");
     expect(form.getFieldState("a")!.validating).toBe(true);
 
-    // a's run was superseded by b's, so its error must not be applied
-    resolvers.a("superseded error");
+    // b's run did not validate a, so a's result still counts
+    resolvers.a("a error");
     await flush();
     expect(a.mock.calls.map(([state]) => state.validating)).toEqual([false, true, false]);
     expect(form.getFieldState("a")!.validating).toBe(false);
     expect(form.getFieldState("b")!.validating).toBe(true);
     expect(form.getState().validating).toBe(true);
-    expect(form.getState().errors).toEqual({});
+    expect(form.getState().errors).toEqual({ a: "a error" });
 
     resolvers.b();
     await flush();
+    expect(form.getState().errors).toEqual({ a: "a error" });
     expect(form.getFieldState("b")!.validating).toBe(false);
     expect(form.getState().validating).toBe(false);
     expect(a).toHaveBeenCalledTimes(3);
+  });
+
+  describe("overlapping validation runs", () => {
+    const flush = () => new Promise((resolve) => setTimeout(resolve, 5));
+    const setup = (validateFieldsOfB: string[]) => {
+      const onSubmit = jest.fn();
+      const form = createForm<any>({ onSubmit });
+      const resolvers: Record<string, ((error?: string) => void)[]> = { a: [], b: [] };
+      const register = (name: string, validateFields: string[]) =>
+        form.registerField(name, () => { }, {}, {
+          validateFields,
+          getValidator: () => (value) =>
+            value
+              ? new Promise((resolve) => {
+                resolvers[name].push(resolve);
+              })
+              : undefined,
+        });
+      register("a", []);
+      register("b", validateFieldsOfB);
+      return { form, onSubmit, resolvers };
+    };
+
+    it("should keep a field's async error when a newer run did not validate that field", async () => {
+      const { form, onSubmit, resolvers } = setup([]);
+      form.change("a", "1");
+      form.change("b", "1");
+      form.submit();
+
+      // the newer run completes first
+      resolvers.b[0]();
+      await flush();
+      resolvers.a[0]("a error");
+      await flush();
+
+      expect(form.getState().errors).toEqual({ a: "a error" });
+      expect(form.getState().valid).toBe(false);
+      expect(form.getState().submitFailed).toBe(true);
+      expect(onSubmit).not.toHaveBeenCalled();
+    });
+
+    it("should ignore a field's async error when a newer run validated that field", async () => {
+      const { form, resolvers } = setup(["a"]);
+      form.change("a", "1");
+      form.change("b", "1");
+      expect(resolvers.a).toHaveLength(2);
+
+      resolvers.a[1]();
+      resolvers.b[0]();
+      await flush();
+      resolvers.a[0]("outdated error");
+      await flush();
+
+      expect(form.getState().errors).toEqual({});
+      expect(form.getState().valid).toBe(true);
+    });
   });
 });
