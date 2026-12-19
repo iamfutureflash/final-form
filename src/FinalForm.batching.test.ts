@@ -395,4 +395,42 @@ describe("FinalForm.batching", () => {
     expect(form.getState().errors).toEqual({ foo: "async error" });
     expect(form.getState().submitFailed).toBe(true);
   });
+
+  it("should publish async validation started by a blocked submit in a batch", async () => {
+    let resolveValidator: (error?: string) => void = () => { };
+    const onSubmit = jest.fn();
+    const form = createForm<any>({ onSubmit });
+    const field = jest.fn();
+    form.registerField("required", () => { }, {}, {
+      getValidator: () => (value) => (value ? undefined : "required"),
+    });
+    form.registerField("foo", field, { validating: true, error: true }, {
+      getValidator: () => (value) =>
+        value
+          ? new Promise((resolve) => {
+            resolveValidator = resolve;
+          })
+          : undefined,
+    });
+    field.mockClear();
+
+    form.batch(() => {
+      form.change("foo", "bar");
+      form.submit();
+      expect(field).not.toHaveBeenCalled();
+    });
+    expect(onSubmit).not.toHaveBeenCalled();
+    expect(form.getFieldState("foo")?.validating).toBe(true);
+
+    resolveValidator("async error");
+    await new Promise((resolve) => setTimeout(resolve, 5));
+
+    expect(form.getFieldState("foo")?.validating).toBe(false);
+    expect(form.getFieldState("foo")?.error).toBe("async error");
+    expect(field).toHaveBeenCalledTimes(2);
+    expect(field.mock.calls[1][0]).toMatchObject({
+      validating: false,
+      error: "async error",
+    });
+  });
 });

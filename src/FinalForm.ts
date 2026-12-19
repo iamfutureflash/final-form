@@ -1311,7 +1311,11 @@ function createForm<
         // submitting inside a batch must not rely on outdated errors
         const { fieldChanged } = batchedValidation;
         batchedValidation = undefined;
-        validateNow(fieldChanged, () => {});
+        validateNow(fieldChanged, () => {
+          // silent until the batch ends, but needed when async validation completes
+          notifyFieldListeners(undefined);
+          notifyFormListeners();
+        });
       }
 
       if (hasSyncErrors()) {
