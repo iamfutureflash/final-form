@@ -18,6 +18,7 @@ import {
   FormState,
   FormSubscriber,
   FormSubscription,
+  GetFieldValidator,
   InternalFieldState,
   InternalFormState,
   IsEqual,
@@ -345,18 +346,39 @@ function createForm<
     }, []);
   };
 
+  // where a validator was registered, so a removed one can be told apart
+  type ValidatorSource = { index: number; getValidator: GetFieldValidator<any> };
+  const isRegisteredValidator = (
+    field: InternalFieldState,
+    source: ValidatorSource | undefined,
+  ) => !source || field.validators[source.index] === source.getValidator;
+
   const runFieldLevelValidation = (
     field: InternalFieldState,
-    setError: (error: any | undefined) => void,
+    setError: (error: any | undefined, source?: ValidatorSource) => void,
   ): Promise<any>[] => {
     const promises = [];
-    const validators = getValidators(field);
+    // keep each validator with the getter that registered it
+    const sources: ValidatorSource[] = [];
+    const validators = field && field.validators
+      ? Object.keys(field.validators).reduce((result, index) => {
+        const getValidator = field.validators[Number(index)];
+        const validator = getValidator();
+        if (validator) {
+          result.push(validator);
+          sources.push({ index: Number(index), getValidator });
+        }
+        return result;
+      }, [])
+      : [];
     if (validators.length) {
       let error: any;
+      let errorSource: ValidatorSource | undefined;
       // Bump validation key once per validation run (all validators share same key)
       field.asyncValidationKey++;
       const fieldValidationKey = field.asyncValidationKey;
-      validators.forEach((validator) => {
+      validators.forEach((validator, i) => {
+        const source = sources[i];
         const errorOrPromise = validator(
           getIn(state.formState.values as object, field.name),
           state.formState.values,
@@ -383,8 +405,12 @@ function createForm<
                 currentField.validating = false;
               }
               // Only apply error if this validation hasn't been superseded by a newer one
-              if (fieldValidationKey === currentField.asyncValidationKey) {
-                setError(error);
+              // and its validator is still registered
+              if (
+                fieldValidationKey === currentField.asyncValidationKey &&
+                isRegisteredValidator(currentField, source)
+              ) {
+                setError(error, source);
               }
             }
           }); // errors must be resolved, not rejected
@@ -392,9 +418,10 @@ function createForm<
         } else if (!error) {
           // first registered validator wins
           error = errorOrPromise;
+          errorSource = source;
         }
       });
-      setError(error);
+      setError(error, errorSource);
     }
     return promises;
   };
@@ -449,6 +476,7 @@ function createForm<
     let recordLevelErrors: AnyObject = {};
     let asyncRecordLevelErrors: AnyObject = {};
     const fieldLevelErrors: Record<string, any> = {};
+    const fieldLevelErrorSources: Record<string, ValidatorSource | undefined> = {};
 
     const promises = [
       ...runRecordLevelValidation((errors, wasAsync: boolean) => {
@@ -461,8 +489,9 @@ function createForm<
       ...fieldKeys.reduce(
         (result, name) =>
           result.concat(
-            runFieldLevelValidation(fields[name], (error: any) => {
+            runFieldLevelValidation(fields[name], (error: any, source) => {
               fieldLevelErrors[name] = error;
+              fieldLevelErrorSources[name] = source;
             }),
           ),
         [],
@@ -489,15 +518,18 @@ function createForm<
       asyncValidationPromises[asyncValidationPromiseKey] = promise;
     }
 
+    // getError receives the errors merged so far, as a child can take its parent's error
     const mergeFieldErrors = (
       errors: AnyObject,
-      forEachError: (fn: (name: string, error: any) => void) => void,
+      names: string[],
+      getError: (name: string, merged: AnyObject) => any,
     ): AnyObject => {
       let merged = errors;
-      forEachError((name, error) => {
-        merged = setIn(merged, name, error) || {};
+      names.forEach((name) => {
+        merged = setIn(merged, name, getError(name, merged)) || {};
       });
-      forEachError((name, error) => {
+      names.forEach((name) => {
+        const error = getError(name, merged);
         if (error && error[ARRAY_ERROR]) {
           const existing = getIn(merged, name);
           const copy: any = [...existing];
@@ -516,29 +548,24 @@ function createForm<
           ? asyncRecordLevelErrors // new async errors
           : formState.asyncErrors), // previous async errors
       };
-      const forEachError = (fn: (name: string, error: any) => void) => {
-        fieldKeys.forEach((name) => {
-          if (fields[name]) {
-            // make sure field is still registered
-            // field-level errors take precedent over record-level errors
-            const recordLevelError = getIn(recordLevelErrors, name);
-            const asyncRecordLevelError = afterAsync ? getIn(asyncRecordLevelErrors, name) : undefined;
-            const errorFromParent = getIn(merged, name);
-            const hasFieldLevelValidation = getValidators(safeFields[name])
-              .length;
-            const fieldLevelError = fieldLevelErrors[name];
-            fn(
-              name,
-              (hasFieldLevelValidation && fieldLevelError) ||
-              (validate && (asyncRecordLevelError || recordLevelError)) ||
-              (!recordLevelError && !limitedFieldLevelValidation
-                ? errorFromParent
-                : undefined),
-            );
-          }
-        });
-      };
-      merged = mergeFieldErrors(merged, forEachError);
+      // make sure field is still registered
+      const names = fieldKeys.filter((name) => fields[name]);
+      merged = mergeFieldErrors(merged, names, (name, current) => {
+        // field-level errors take precedent over record-level errors
+        const recordLevelError = getIn(recordLevelErrors, name);
+        const asyncRecordLevelError = afterAsync ? getIn(asyncRecordLevelErrors, name) : undefined;
+        const errorFromParent = getIn(current, name);
+        const hasFieldLevelValidation = getValidators(safeFields[name])
+          .length;
+        const fieldLevelError = fieldLevelErrors[name];
+        return (
+          (hasFieldLevelValidation && fieldLevelError) ||
+          (validate && (asyncRecordLevelError || recordLevelError)) ||
+          (!recordLevelError && !limitedFieldLevelValidation
+            ? errorFromParent
+            : undefined)
+        );
+      });
       if (!shallowEqual(formState.errors, merged)) {
         formState.errors = merged;
       }
@@ -551,15 +578,33 @@ function createForm<
     // A newer run has replaced the record-level results, but it may have been
     // limited to other fields. Keep the errors of fields it did not validate.
     const processSupersededErrors = () => {
+      const isCurrent = (name: string) =>
+        !!state.fields[name] &&
+        state.fields[name].validationRunKey === asyncValidationPromiseKey;
       const names = fieldKeys.filter(
         (name) =>
           fieldLevelErrors[name] &&
-          state.fields[name] &&
-          state.fields[name].validationRunKey === asyncValidationPromiseKey,
+          isCurrent(name) &&
+          isRegisteredValidator(state.fields[name], fieldLevelErrorSources[name]),
       );
       if (names.length) {
-        state.formState.errors = mergeFieldErrors(state.formState.errors, (fn) =>
-          names.forEach((name) => fn(name, fieldLevelErrors[name])),
+        const previous = state.formState.errors;
+        // keep the errors that newer runs gave to fields inside these ones
+        const descendants = Object.keys(state.fields).filter(
+          (field) =>
+            !isCurrent(field) &&
+            getIn(previous, field) !== undefined &&
+            names.some(
+              (name) => field.startsWith(name + ".") || field.startsWith(name + "["),
+            ),
+        );
+        state.formState.errors = mergeFieldErrors(
+          previous,
+          names.concat(descendants),
+          (name) =>
+            name in fieldLevelErrors && isCurrent(name)
+              ? fieldLevelErrors[name]
+              : getIn(previous, name),
         );
       }
     };

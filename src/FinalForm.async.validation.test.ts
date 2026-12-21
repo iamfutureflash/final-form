@@ -1,4 +1,5 @@
 import createForm from "./FinalForm";
+import { ARRAY_ERROR } from "./constants";
 
 const onSubmitMock = (values: any) => { };
 
@@ -272,6 +273,91 @@ describe("FinalForm.async.validation", () => {
 
       expect(form.getState().errors).toEqual({});
       expect(form.getState().valid).toBe(true);
+    });
+
+    it("should ignore a late result from a validator removed silently", async () => {
+      const form = createForm<any>({ onSubmit: () => { } });
+      const resolvers: ((error?: string) => void)[] = [];
+      const asyncValidator = () => (value) =>
+        value
+          ? new Promise((resolve) => {
+            resolvers.push(resolve);
+          })
+          : undefined;
+      form.registerField("a", () => { }, {}, { validateFields: [], getValidator: asyncValidator });
+      const unregister = form.registerField("a", () => { }, {}, {
+        silent: true,
+        validateFields: [],
+        getValidator: asyncValidator,
+      });
+      form.registerField("b", () => { }, {}, { validateFields: [] });
+      form.change("a", "1");
+      form.change("b", "1");
+      unregister();
+
+      // the removed validator resolves last; the remaining one has no error
+      resolvers[0]();
+      resolvers[1]("removed error");
+      await flush();
+      expect(form.getState().errors).toEqual({});
+    });
+
+    it("should keep a late result from a validator that is still registered", async () => {
+      const form = createForm<any>({ onSubmit: () => { } });
+      let resolve: (error?: string) => void = () => { };
+      form.registerField("a", () => { }, {}, {
+        validateFields: [],
+        getValidator: () => (value) =>
+          value
+            ? new Promise((r) => {
+              resolve = r;
+            })
+            : undefined,
+      });
+      const unregister = form.registerField("a", () => { }, {}, {
+        silent: true,
+        validateFields: [],
+        getValidator: () => () => undefined,
+      });
+      form.registerField("b", () => { }, {}, { validateFields: [] });
+      form.change("a", "1");
+      form.change("b", "1");
+      unregister();
+
+      resolve("a error");
+      await flush();
+      expect(form.getState().errors).toEqual({ a: "a error" });
+    });
+
+    it("should keep a newer child error when an older parent result arrives", async () => {
+      const form = createForm<any>({ onSubmit: () => { } });
+      let resolve: (error?: any) => void = () => { };
+      form.registerField("items", () => { }, {}, {
+        validateFields: [],
+        getValidator: () => (value) =>
+          value
+            ? new Promise((r) => {
+              resolve = r;
+            })
+            : undefined,
+      });
+      const child = jest.fn();
+      form.registerField("items[0]", child, { error: true }, {
+        validateFields: [],
+        getValidator: () => (value) => (value ? undefined : "Required"),
+      });
+      form.change("items", ["x"]);
+      form.change("items[0]", undefined);
+
+      const arrayError: any = [];
+      arrayError[ARRAY_ERROR] = "Too few";
+      resolve(arrayError);
+      await flush();
+
+      const errors = form.getState().errors as any;
+      expect(errors.items[0]).toBe("Required");
+      expect(errors.items[ARRAY_ERROR]).toBe("Too few");
+      expect(form.getFieldState("items[0]")!.error).toBe("Required");
     });
   });
 });
