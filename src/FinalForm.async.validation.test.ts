@@ -359,5 +359,60 @@ describe("FinalForm.async.validation", () => {
       expect(errors.items[ARRAY_ERROR]).toBe("Too few");
       expect(form.getFieldState("items[0]")!.error).toBe("Required");
     });
+
+    it("should not restore an outdated child error when an older parent result arrives", async () => {
+      const form = createForm<any>({ onSubmit: () => { } });
+      let resolve: (error?: any) => void = () => { };
+      form.registerField("items", () => { }, {}, {
+        validateFields: [],
+        getValidator: () => (value) =>
+          value
+            ? new Promise((r) => {
+              resolve = r;
+            })
+            : undefined,
+      });
+      form.registerField("items[0]", () => { }, { error: true }, {
+        validateFields: [],
+        getValidator: () => (value) => (value ? undefined : "Required"),
+      });
+      form.change("items", [""]);
+      form.change("items[0]", "fixed");
+
+      resolve(["Required"]);
+      await flush();
+
+      expect(form.getFieldState("items[0]")!.error).toBeUndefined();
+      expect(form.getState().valid).toBe(true);
+    });
+
+    it("should not apply a cached error from a removed validator when validation completes", async () => {
+      const form = createForm<any>({ onSubmit: () => { } });
+      let resolve: (error?: string) => void = () => { };
+      const unregisterV1 = form.registerField("a", () => { }, {}, {
+        silent: true,
+        getValidator: () => (value) => (value ? "X" : undefined),
+      });
+      const unregisterV2 = form.registerField("a", () => { }, {}, {
+        silent: true,
+        getValidator: () => (value) =>
+          value
+            ? new Promise((r) => {
+              resolve = r;
+            })
+            : undefined,
+      });
+      form.registerField("a", () => { }, {}, {
+        getValidator: () => () => undefined,
+      });
+      form.change("a", "1");
+      expect(form.getState().errors).toEqual({ a: "X" });
+      unregisterV1();
+      unregisterV2();
+
+      resolve();
+      await flush();
+      expect(form.getState().errors).toEqual({});
+    });
   });
 });

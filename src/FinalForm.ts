@@ -557,7 +557,13 @@ function createForm<
         const errorFromParent = getIn(current, name);
         const hasFieldLevelValidation = getValidators(safeFields[name])
           .length;
-        const fieldLevelError = fieldLevelErrors[name];
+        // ignore an error whose validator has since been removed
+        const fieldLevelError = isRegisteredValidator(
+          safeFields[name],
+          fieldLevelErrorSources[name],
+        )
+          ? fieldLevelErrors[name]
+          : undefined;
         return (
           (hasFieldLevelValidation && fieldLevelError) ||
           (validate && (asyncRecordLevelError || recordLevelError)) ||
@@ -589,11 +595,10 @@ function createForm<
       );
       if (names.length) {
         const previous = state.formState.errors;
-        // keep the errors that newer runs gave to fields inside these ones
+        // keep the results that newer runs gave to fields inside these ones
         const descendants = Object.keys(state.fields).filter(
           (field) =>
-            !isCurrent(field) &&
-            getIn(previous, field) !== undefined &&
+            (state.fields[field].validationRunKey ?? 0) > asyncValidationPromiseKey &&
             names.some(
               (name) => field.startsWith(name + ".") || field.startsWith(name + "["),
             ),
